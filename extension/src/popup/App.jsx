@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Play, ToggleLeft, ToggleRight, X, Eye, EyeOff, Save } from 'lucide-react';
+import { Play, ToggleLeft, ToggleRight, X, Eye, EyeOff, Save, Check, CheckCircle2, AlertTriangle, AlertCircle, Loader2 } from 'lucide-react';
 import Header          from './components/Header';
 import ProfileSelector from './components/ProfileSelector';
 import { useChromeStorage } from './hooks/useChromeStorage';
@@ -180,7 +180,7 @@ function SettingsPanel({ geminiApiKey, onSaveKey, onClose }) {
         className="w-full btn-primary flex items-center justify-center gap-1.5 py-2 text-xs font-medium"
       >
         {saved ? (
-          <><span>✅</span> Key Saved!</>
+          <><Check size={13} /> Key Saved!</>
         ) : (
           <><Save size={13} /> Save API Key</>
         )}
@@ -213,7 +213,12 @@ export default function App() {
       const tabs = await chrome.tabs.query({});
       for (const t of tabs) {
         if (!t?.id || !t?.url) continue;
-        if (t.url.includes('localhost') || t.url.includes('127.0.0.1') || t.url.includes('fillkaro')) {
+        if (
+          t.url.includes('localhost') ||
+          t.url.includes('127.0.0.1') ||
+          t.url.includes('fillkaro') ||
+          t.url.includes('fill-karo')
+        ) {
           try {
             const results = await chrome.scripting.executeScript({
               target: { tabId: t.id },
@@ -446,28 +451,35 @@ export default function App() {
               }`}>
                 {fillStatus === 'filling' && (
                   <p className="text-blue-600 flex items-center gap-1.5">
-                    <span className="animate-spin inline-block">⚙</span> Scanning &amp; filling fields…
+                    <Loader2 size={13} className="animate-spin shrink-0" /> Scanning &amp; filling fields…
                   </p>
                 )}
                 {fillStatus === 'filled' && fillResult && (
                   <>
-                    <p className="font-medium text-green-700">Filled {fillResult.filled}/{fillResult.total} fields</p>
+                    <p className="font-medium text-green-700 flex items-center gap-1.5">
+                      <CheckCircle2 size={14} className="shrink-0" />
+                      Filled {fillResult.filled}/{fillResult.total} fields
+                    </p>
                     {aiEngine && (
-                      <p className="text-[10px] text-green-500">
+                      <p className="text-[10px] text-green-600">
                         {aiEngine === 'gemini'
                           ? 'Gemini AI + Dice fallback'
                           : 'Dice coefficient matching'}
                       </p>
                     )}
                     {fillResult.aiError && (
-                      <p className="text-[10px] text-amber-600 border-t border-green-200 pt-1 mt-1">
-                        AI fallback: {fillResult.aiError}
+                      <p className="text-[10px] text-amber-600 border-t border-green-200 pt-1 mt-1 flex items-start gap-1">
+                        <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+                        <span>AI fallback: {fillResult.aiError}</span>
                       </p>
                     )}
                   </>
                 )}
                 {fillStatus === 'error' && (
-                  <p className="text-red-600">❌ {fillResult?.error}</p>
+                  <p className="text-red-600 flex items-start gap-1.5">
+                    <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                    <span>{fillResult?.error}</span>
+                  </p>
                 )}
               </div>
             )}
