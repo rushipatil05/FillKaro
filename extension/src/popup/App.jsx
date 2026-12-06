@@ -18,111 +18,99 @@ function sendMsg(tabId, msg, ms = 8000) {
 }
 
 /**
- * AI matching using Google's gemini-embedding-001 (free, fast, accurate).
- * Embeds field labels + profile keys → cosine similarity → best match per field.
+ * AI matching using Google Gemini API (generateContent with structured JSON).
+ * Compares form field labels + context against saved profile field names.
+ * Only field labels/context and profile keys are sent (never user values).
  */
-async function matchWithEmbeddings(apiKey, fields, profileMap) {
+async function matchWithGemini(apiKey, fields, profileMap) {
   if (!apiKey) return null;
 
-  const profileKeys = Object.keys(profileMap);
-
-  // Build richer text for each field — combine label AND placeholder for better context
-  // e.g. "comments your comment" matches "review" much better than just "comments"
-  const fieldLabels = fields.map(f => {
-    const label = (f.label || f.ariaLabel || f.name || '').toLowerCase().trim();
-    const hint  = (f.placeholder || '').toLowerCase().trim();
-    return hint && hint !== label ? `${label} ${hint}` : label || f.type || '';
+  const profileKeys = Object.keys(profileMap).filter(k => {
+    const v = profileMap[k];
+    return v !== undefined && v !== null && String(v).trim() !== '';
   });
 
-  // Only embed fields that have a label
-  const validIndices = fieldLabels
-    .map((t, i) => ({ t, i }))
-    .filter(({ t }) => t.length > 0)
-    .map(({ i }) => i);
+  // Collect only fields that have usable context to avoid wasted tokens
+  const fieldDescriptors = fields
+    .map((f, idx) => ({
+      index: idx,
+      label: (f.label || f.ariaLabel || '').trim(),
+      placeholder: (f.placeholder || '').trim(),
+      name: (f.name || '').trim(),
+      type: f.type || 'text',
+      ...(Array.isArray(f.options) && f.options.length > 0
+        ? { options: f.options.slice(0, 10).map(o => o.text || o.value).filter(Boolean) }
+        : {}),
+    }))
+    .filter(f => f.label || f.placeholder || f.name);
 
-  if (!validIndices.length || !profileKeys.length) return null;
+  if (!fieldDescriptors.length || !profileKeys.length) return null;
 
-  // Embed profile keys directly for clean semantic comparison
-  const profileTexts = profileKeys.map(k => k.toLowerCase().trim());
+  const prompt = `You are a form-field matching assistant.
+Match each form field below to the single best matching profile field name from the available profile keys.
 
-  const allTexts = [
-    ...validIndices.map(i => fieldLabels[i]),
-    ...profileTexts,
-  ];
+Rules:
+1. Match by real-world semantic meaning and form context, NOT just similar or overlapping words.
+   For example: "Phone" (device/model name) and "Phone Number" (contact number) are NOT equivalent; "10th %" and "CGPA" are NOT equivalent.
+2. Return null for any field that has no clear match or is ambiguous. Never force a guess.
+3. Return ONLY a valid JSON object mapping each form field "index" (as a string) to either the exact matching profile key string or null.
+   Example: {"0": "Full Name", "1": "Email", "2": null}
 
-  // Embed everything in parallel — gemini-embedding-001 on v1 (not v1beta)
-  const embeddings = await Promise.all(
-    allTexts.map(async (text) => {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1/models/gemini-embedding-001:embedContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            content: { parts: [{ text }] },
-            taskType: 'SEMANTIC_SIMILARITY',
-          }),
-          signal: AbortSignal.timeout(10000),
-        }
-      );
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(`Embedding ${res.status}: ${err?.error?.message || 'failed'}`);
-      }
-      const data = await res.json();
-      return data.embedding.values;
-    })
+Available profile keys:
+${JSON.stringify(profileKeys)}
+
+Form fields:
+${JSON.stringify(fieldDescriptors)}`;
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature: 0,
+        },
+      }),
+      signal: AbortSignal.timeout(12000),
+    }
   );
 
-  const fieldEmbeddings = embeddings.slice(0, validIndices.length);
-  const keyEmbeddings   = embeddings.slice(validIndices.length);
-
-  // Cosine similarity
-  function cosine(a, b) {
-    let dot = 0, magA = 0, magB = 0;
-    for (let i = 0; i < a.length; i++) {
-      dot += a[i] * b[i]; magA += a[i] * a[i]; magB += b[i] * b[i];
-    }
-    return (!magA || !magB) ? 0 : dot / (Math.sqrt(magA) * Math.sqrt(magB));
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(`Gemini ${res.status}: ${err?.error?.message || 'request failed'}`);
   }
 
-  // In gemini-embedding-001:
-  // Related concepts (e.g. Location vs Address) score 0.85 - 0.95
-  // Unrelated concepts score < 0.82
-  const THRESHOLD = 0.82;
-  const MIN_GAP   = 0.01;
+  const data = await res.json();
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  if (!rawText) return null;
+
+  // Strip optional markdown code fences if present
+  const cleaned = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  const parsed = JSON.parse(cleaned);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+  // Map returned keys case-insensitively back to exact profileMap keys & attach values locally
+  const keyLookup = new Map(profileKeys.map(k => [k.toLowerCase().trim(), k]));
   const aiMatches = {};
 
-  validIndices.forEach((fieldIdx, embIdx) => {
-    const scores = keyEmbeddings.map(keyEmb => cosine(fieldEmbeddings[embIdx], keyEmb));
+  for (const [idxKey, matchedKey] of Object.entries(parsed)) {
+    if (!matchedKey || typeof matchedKey !== 'string') continue;
+    const exactKey = profileMap[matchedKey] !== undefined
+      ? matchedKey
+      : keyLookup.get(matchedKey.toLowerCase().trim());
 
-    let bestScore = -1, bestKeyIdx = -1;
-    let secondScore = -1;
-    for (let k = 0; k < scores.length; k++) {
-      if (scores[k] > bestScore) {
-        secondScore = bestScore;
-        bestScore   = scores[k];
-        bestKeyIdx  = k;
-      } else if (scores[k] > secondScore) {
-        secondScore = scores[k];
-      }
-    }
-
-    const gap = bestScore - secondScore;
-    console.log(
-      `[FillKaro] Field "${fieldLabels[fieldIdx]}" → best: "${profileKeys[bestKeyIdx]}" (${bestScore.toFixed(3)}, gap ${gap.toFixed(3)})`
-    );
-
-    const isMatch = (bestScore >= THRESHOLD && gap >= MIN_GAP) || bestScore >= 0.86;
-    if (isMatch && bestKeyIdx >= 0) {
-      aiMatches[fieldIdx] = {
-        key:   profileKeys[bestKeyIdx],
-        value: profileMap[profileKeys[bestKeyIdx]],
+    if (exactKey && profileMap[exactKey] !== undefined && profileMap[exactKey] !== '') {
+      aiMatches[idxKey] = {
+        key: exactKey,
+        value: profileMap[exactKey],
       };
     }
-  });
+  }
 
-  console.log('[FillKaro] Embedding matched:', Object.keys(aiMatches).length, '/', fields.length, 'fields');
+  console.log('[FillKaro] Gemini matched:', Object.keys(aiMatches).length, '/', fields.length, 'fields');
   return Object.keys(aiMatches).length > 0 ? aiMatches : null;
 }
 
@@ -303,7 +291,7 @@ export default function App() {
       return;
     }
 
-    const profile = Object.fromEntries(Object.entries(selectedProfile.fieldMap));
+    const profile = selectedProfile.fieldMap;
 
     setFillStatus('filling');
     setFillResult(null);
@@ -337,21 +325,21 @@ export default function App() {
       const currentFields = scanRes.fields || [];
       if (!currentFields.length) throw new Error('No fillable form fields found on this page.');
 
-      // ── AI Matching: gemini-embedding-001 → Dice fallback ──
+      // ── AI Matching: Gemini API → Dice fallback ──
       let aiMatches = {};
       let usedEngine = 'dice';
       let aiError = null;
 
       if (geminiApiKey && useGemini) {
         try {
-          const embMatches = await matchWithEmbeddings(geminiApiKey, currentFields, profile);
-          if (embMatches && Object.keys(embMatches).length > 0) {
-            aiMatches = embMatches;
-            usedEngine = 'embedding';
+          const geminiMatches = await matchWithGemini(geminiApiKey, currentFields, profile);
+          if (geminiMatches && Object.keys(geminiMatches).length > 0) {
+            aiMatches = geminiMatches;
+            usedEngine = 'gemini';
           }
         } catch (err) {
           aiError = err.message;
-          console.warn('[FillKaro] Embedding failed, falling back to Dice:', err.message);
+          console.warn('[FillKaro] Gemini matching failed, falling back to Dice:', err.message);
         }
       }
 
@@ -382,9 +370,7 @@ export default function App() {
     }
   };
 
-  const profileMap = selectedProfile?.fieldMap
-    ? Object.fromEntries(Object.entries(selectedProfile.fieldMap))
-    : null;
+  const profileMap = selectedProfile?.fieldMap || null;
 
   return (
     <div className="flex flex-col bg-white" style={{ width: 380, minHeight: 400 }}>
@@ -433,7 +419,7 @@ export default function App() {
                 </p>
                 <p className="text-[10px] text-slate-400">
                   {geminiApiKey
-                    ? 'Semantic embeddings + Dice fallback'
+                    ? 'Gemini AI + Dice fallback'
                     : <span>No key set — <button onClick={() => setActiveView('settings')} className="text-brand-500 underline">add one in Settings</button></span>
                   }
                 </p>
@@ -465,17 +451,17 @@ export default function App() {
                 )}
                 {fillStatus === 'filled' && fillResult && (
                   <>
-                    <p className="font-medium text-green-700">✅ Filled {fillResult.filled}/{fillResult.total} fields</p>
+                    <p className="font-medium text-green-700">Filled {fillResult.filled}/{fillResult.total} fields</p>
                     {aiEngine && (
                       <p className="text-[10px] text-green-500">
-                        {aiEngine === 'embedding'
-                          ? '🧠 Gemini AI Embeddings + Dice fallback'
-                          : '🎲 Dice coefficient matching'}
+                        {aiEngine === 'gemini'
+                          ? 'Gemini AI + Dice fallback'
+                          : 'Dice coefficient matching'}
                       </p>
                     )}
                     {fillResult.aiError && (
                       <p className="text-[10px] text-amber-600 border-t border-green-200 pt-1 mt-1">
-                        ⚠️ AI fallback: {fillResult.aiError}
+                        AI fallback: {fillResult.aiError}
                       </p>
                     )}
                   </>
@@ -489,7 +475,7 @@ export default function App() {
             {/* System page warning — show instead of making user click first */}
             {onSystemPage && (
               <div className="rounded-xl p-3 text-xs bg-amber-50 border border-amber-200 text-amber-800 space-y-0.5">
-                <p className="font-semibold">⚠️ System page detected</p>
+                <p className="font-semibold">System page detected</p>
                 <p className="text-amber-700">
                   Open a real website (e.g. a Google Form, job application, or college admission form), then click the FillKaro icon again.
                 </p>

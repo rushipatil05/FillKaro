@@ -47,14 +47,6 @@ function messageHandler(message, _sender, sendResponse) {
       return true; // async
     }
 
-    case 'GET_PAGE_INFO':
-      sendResponse({
-        url:    window.location.href,
-        domain: window.location.hostname,
-        title:  document.title,
-      });
-      break;
-
     default:
       sendResponse({ success: false, error: 'Unknown action: ' + message.action });
   }

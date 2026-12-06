@@ -76,7 +76,6 @@ export default function Profiles() {
   const [editing,  setEditing]    = useState(null);
   const [form,     setForm]       = useState(EMPTY_FORM);
   const [pairs,    setPairs]      = useState([{ key: '', value: '' }]);
-  const [tab, setTab] = useState('manual');
 
   const load = () =>
     getProfiles().then(setProfiles).catch(console.error).finally(() => setLoading(false));
@@ -111,7 +110,6 @@ export default function Profiles() {
     setEditing(null);
     setForm(EMPTY_FORM);
     setPairs([{ key: '', value: '' }]);
-    setTab('manual');
     setShowForm(true);
   };
 
@@ -120,7 +118,6 @@ export default function Profiles() {
     setForm({ name: p.name, description: p.description || '', tags: (p.tags || []).join(', ') });
     const mapped = mapToPairs(p.fieldMap);
     setPairs(mapped.length ? mapped : [{ key: '', value: '' }]);
-    setTab('manual');
     setShowForm(true);
   };
 

@@ -553,6 +553,32 @@ function findElement(field) {
 }
 
 
+/* ──────────────────────────────────────────────────────────
+   Final value validation against expected form field type
+─────────────────────────────────────────────────────────── */
+function isValueValidForField(field, value) {
+  if (value === null || value === undefined) return false;
+  const str = String(value).trim();
+  if (!str) return false;
+
+  switch (field.type) {
+    case 'email':
+      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str);
+    case 'tel':
+      return /\d{5,}/.test(str.replace(/[\s\-().+]/g, ''));
+    case 'number':
+      return !Number.isNaN(Number(str));
+    case 'url':
+      return /^https?:\/\/.+/i.test(str) || /^[^\s]+\.[^\s]{2,}$/.test(str);
+    case 'date':
+      return !Number.isNaN(Date.parse(str));
+    case 'checkbox':
+      return ['true', 'false', 'yes', 'no', '1', '0', 'on', 'off', 'checked', 'unchecked', 'x'].includes(str.toLowerCase());
+    default:
+      return true;
+  }
+}
+
 export async function autofill(fields, profileMap, options = {}) {
   const { threshold = 0.42, delayBetween = 60, aiMatches = {} } = options;
   const results = [];
@@ -618,6 +644,11 @@ export async function autofill(fields, profileMap, options = {}) {
       continue;
     }
 
+    if (!isValueValidForField(field, fillValue)) {
+      results.push({ ...field, matched: false, reason: `type mismatch for "${field.type}"` });
+      continue;
+    }
+
     /* ── Special case: ARIA radio (Google Forms) — handle before findElement ── */
     if (field.type === 'ariaradio') {
       const filled = fillAriaRadio(field, fillValue);
@@ -641,18 +672,25 @@ export async function autofill(fields, profileMap, options = {}) {
 
     try {
       const t = field.type;
+      let didFill = true;
       if (t === 'select' || field.tagName === 'select') {
-        fillSelect(el, fillValue);
+        didFill = fillSelect(el, fillValue);
       } else if (t === 'radio') {
-        fillRadio(field.name, fillValue, el);
+        didFill = fillRadio(field.name, fillValue, el);
       } else if (t === 'checkbox') {
-        fillCheckbox(el, fillValue);
+        didFill = fillCheckbox(el, fillValue);
       } else {
         await fillText(el, fillValue);
       }
 
-      results.push({ ...field, matched: true, matchedKey, value: fillValue });
-      if (delayBetween > 0) await sleep(delayBetween);
+      results.push({
+        ...field,
+        matched:    didFill,
+        matchedKey: didFill ? matchedKey : null,
+        value:      fillValue,
+        reason:     didFill ? undefined : `no matching option for ${t}`,
+      });
+      if (didFill && delayBetween > 0) await sleep(delayBetween);
     } catch (err) {
       results.push({ ...field, matched: false, reason: err.message });
     }
